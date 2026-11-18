@@ -129,11 +129,17 @@ export class ClientManager {
   /**
    * The upstream no longer knows our session: a Streamable HTTP server answers 404 for an unknown
    * mcp-session-id (the MCP spec tells the client to start a new session), which happens whenever
-   * the upstream process restarts while we keep running. mcp-proxy words it "Session not found".
+   * the upstream process restarts while we keep running. GitHub's remote MCP instead returns
+   * HTTP 400 with the plain-text body "invalid session".
    */
   private isLostSessionError(error: unknown): boolean {
-    if (error instanceof StreamableHTTPError && error.code === 404) {
-      return true;
+    if (error instanceof StreamableHTTPError) {
+      if (error.code === 404) {
+        return true;
+      }
+      if (error.code === 400 && /\bError POSTing to endpoint:\s+invalid session\s*$/i.test(error.message)) {
+        return true;
+      }
     }
     const message = error instanceof Error ? error.message : String(error);
     return /session not found/i.test(message);

@@ -252,7 +252,7 @@ describe('ClientManager (Integration)', () => {
 
     const connectRemote = async (name: string) => {
       const transport = new StreamableHTTPClientTransport(new URL('http://bridge.local:3074/mcp'), {
-        requestInit: { headers: { 'User-Agent': '1MCP/test' } },
+        requestInit: { headers: { 'User-Agent': '1MCP/test', Authorization: 'Bearer test-token' } },
       }) as AuthProviderTransport;
       (mockClient.connect as unknown as MockInstance).mockResolvedValue(undefined);
       (mockClient.getServerVersion as unknown as MockInstance).mockResolvedValue({ name: 'redis', version: '1' });
@@ -265,9 +265,12 @@ describe('ClientManager (Integration)', () => {
       mockClient.ping = vi.fn().mockResolvedValue({});
     });
 
-    it('reconnects with a new transport when the keepalive ping finds the session gone', async () => {
+    it.each([
+      ['bridge', lostSession()],
+      ['GitHub', new StreamableHTTPError(400, 'Error POSTing to endpoint: invalid session\n')],
+    ])('reconnects when the %s keepalive ping finds the session gone', async (_upstream, error) => {
       const original = await connectRemote('platform_redis_prod_app');
-      (mockClient.ping as unknown as MockInstance).mockRejectedValueOnce(lostSession());
+      (mockClient.ping as unknown as MockInstance).mockRejectedValueOnce(error);
       const createSpy = vi.spyOn(clientManager, 'createSingleClient');
 
       await vi.advanceTimersByTimeAsync(60_000);
@@ -277,7 +280,7 @@ describe('ClientManager (Integration)', () => {
       expect(createSpy).toHaveBeenCalledTimes(1);
       const fresh = clientManager.getTransport('platform_redis_prod_app') as any;
       expect(fresh).not.toBe(original);
-      expect(fresh._requestInit.headers).toEqual({ 'User-Agent': '1MCP/test' });
+      expect(fresh._requestInit.headers).toEqual({ 'User-Agent': '1MCP/test', Authorization: 'Bearer test-token' });
       expect(clientManager.getClients().get('platform_redis_prod_app')!.status).toBe(ClientStatus.Connected);
     });
 
@@ -294,9 +297,12 @@ describe('ClientManager (Integration)', () => {
       expect(createSpy).toHaveBeenCalledTimes(1);
     });
 
-    it('does not reconnect on other ping failures', async () => {
+    it.each([
+      new Error('socket hang up'),
+      new StreamableHTTPError(400, 'Error POSTing to endpoint: invalid request\n'),
+    ])('does not reconnect on an unrelated ping failure (%s)', async (error) => {
       await connectRemote('platform_redis_prod_pss');
-      (mockClient.ping as unknown as MockInstance).mockRejectedValueOnce(new Error('socket hang up'));
+      (mockClient.ping as unknown as MockInstance).mockRejectedValueOnce(error);
       const createSpy = vi.spyOn(clientManager, 'createSingleClient');
 
       await vi.advanceTimersByTimeAsync(60_000);
