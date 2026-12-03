@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
-import { ErrorCode } from '@modelcontextprotocol/sdk/types.js';
+import { ErrorCode, isInitializeRequest } from '@modelcontextprotocol/sdk/types.js';
 
 import { AUTH_CONFIG, STREAMABLE_HTTP_ENDPOINT } from '@src/constants.js';
 import { AsyncLoadingOrchestrator } from '@src/core/capabilities/asyncLoadingOrchestrator.js';
@@ -74,6 +74,22 @@ function setupDisconnectDetection(req: Request, res: Response, sessionId: string
   });
 }
 
+/** Default idle TTL of an in-memory Streamable HTTP session: well above any keepalive interval. */
+const DEFAULT_SESSION_IDLE_TTL_MINUTES = 12 * 60;
+
+/** ONE_MCP_SESSION_IDLE_TTL_MINUTES: unset or invalid = 12 h, 0 = never close idle sessions. */
+export function resolveSessionIdleTtlMs(raw: string | undefined): number {
+  const minutes = raw === undefined || raw.trim() === '' ? NaN : Number(raw);
+  const effective = Number.isFinite(minutes) && minutes >= 0 ? minutes : DEFAULT_SESSION_IDLE_TTL_MINUTES;
+  return effective * 60 * 1000;
+}
+
+/** True when the POST body (a single JSON-RPC message or a batch) holds an `initialize` request. */
+function containsInitializeRequest(body: unknown): boolean {
+  const messages = Array.isArray(body) ? body : [body];
+  return messages.some((message) => isInitializeRequest(message));
+}
+
 export function setupStreamableHttpRoutes(
   router: Router,
   serverManager: ServerManager,
@@ -93,6 +109,9 @@ export function setupStreamableHttpRoutes(
 
   const sessionService =
     injectedSessionService || new SessionService(serverManager, sessionRepository, asyncOrchestrator);
+  if (!injectedSessionService) {
+    sessionService.startIdleSweep(resolveSessionIdleTtlMs(process.env.ONE_MCP_SESSION_IDLE_TTL_MINUTES));
+  }
 
   router.post(STREAMABLE_HTTP_ENDPOINT, ...middlewares, async (req: Request, res: Response) => {
     try {
@@ -118,8 +137,24 @@ export function setupStreamableHttpRoutes(
       } else {
         transport = await sessionService.getSession(sessionId);
 
+        if (!transport && !containsInitializeRequest(req.body)) {
+          // A session we neither hold nor can restore (we restarted, or it expired). A new transport
+          // for anything but `initialize` can only answer 400 "Server not initialized", which clients
+          // do not treat as a lost session, so they retried the dead id forever; and each such id left
+          // a connected, never-initialized session in memory. The MCP spec answer is 404, which makes
+          // the client start a new session.
+          logger.warn(`POST /mcp 404: unknown session ${sessionId}`);
+          res.status(404).json({
+            jsonrpc: '2.0',
+            error: { code: -32001, message: 'Session not found' },
+            id: null,
+          });
+          return;
+        }
+
         if (!transport) {
-          // Session restoration failed - create new session with provided ID (handles proxy use case)
+          // Session restoration failed on an initialize request - create the session with the provided
+          // ID (handles the proxy use case).
           logger.error(`Session restoration failed for ${sessionId}, creating new session as fallback`);
 
           const config = buildConfigFromRequest(res, req, customTemplate);
@@ -156,9 +191,10 @@ export function setupStreamableHttpRoutes(
     let sessionId: string | undefined;
     try {
       // Session id: header (preferred) or query (e.g. EventSource which cannot set custom headers on GET)
-      sessionId = (req.headers['mcp-session-id'] as string | undefined)?.trim()
-        || (req.query['mcp-session-id'] as string | undefined)?.trim()
-        || (req.query.sessionId as string | undefined)?.trim();
+      sessionId =
+        (req.headers['mcp-session-id'] as string | undefined)?.trim() ||
+        (req.query['mcp-session-id'] as string | undefined)?.trim() ||
+        (req.query.sessionId as string | undefined)?.trim();
       if (!sessionId) {
         logger.warn('GET /mcp 400: missing mcp-session-id', {
           hasHeader: 'mcp-session-id' in (req.headers as Record<string, unknown>),
@@ -211,9 +247,10 @@ export function setupStreamableHttpRoutes(
   router.delete(STREAMABLE_HTTP_ENDPOINT, ...middlewares, async (req: Request, res: Response) => {
     let sessionId: string | undefined;
     try {
-      sessionId = (req.headers['mcp-session-id'] as string | undefined)?.trim()
-        || (req.query['mcp-session-id'] as string | undefined)?.trim()
-        || (req.query.sessionId as string | undefined)?.trim();
+      sessionId =
+        (req.headers['mcp-session-id'] as string | undefined)?.trim() ||
+        (req.query['mcp-session-id'] as string | undefined)?.trim() ||
+        (req.query.sessionId as string | undefined)?.trim();
       if (!sessionId) {
         logger.warn('DELETE /mcp 400: missing mcp-session-id', {
           hasHeader: 'mcp-session-id' in (req.headers as Record<string, unknown>),

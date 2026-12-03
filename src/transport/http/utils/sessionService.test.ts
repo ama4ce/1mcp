@@ -562,4 +562,45 @@ describe('SessionService', () => {
       // where real SDK failures can be simulated
     });
   });
+
+  describe('sweepIdleSessions', () => {
+    const HOUR = 60 * 60 * 1000;
+    const streamable = (id: string) => ({
+      server: { transport: new StreamableHTTPServerTransport({ sessionIdGenerator: () => id }) },
+    });
+
+    it('closes a streamable session only after it has been idle for the TTL', async () => {
+      const inbound = new Map<string, any>([['s-idle', streamable('s-idle')]]);
+      (mockServerManager as any).getInboundConnections = vi.fn(() => inbound);
+      const t0 = 1_000_000;
+
+      // First sight starts the clock; nothing is closed yet.
+      expect(sessionService.sweepIdleSessions(HOUR, t0)).toBe(0);
+      expect(sessionService.sweepIdleSessions(HOUR, t0 + HOUR - 1)).toBe(0);
+      expect(mockServerManager.disconnectTransport).not.toHaveBeenCalled();
+
+      expect(sessionService.sweepIdleSessions(HOUR, t0 + HOUR)).toBe(1);
+      expect(mockServerManager.disconnectTransport).toHaveBeenCalledWith('s-idle', true);
+    });
+
+    it('keeps a session that keeps receiving requests', async () => {
+      const inbound = new Map<string, any>([['s-active', streamable('s-active')]]);
+      (mockServerManager as any).getInboundConnections = vi.fn(() => inbound);
+      mockServerManager.getTransport.mockReturnValue(inbound.get('s-active').server.transport);
+
+      await sessionService.getSession('s-active');
+
+      expect(sessionService.sweepIdleSessions(HOUR, Date.now() + HOUR / 2)).toBe(0);
+      expect(mockServerManager.disconnectTransport).not.toHaveBeenCalled();
+    });
+
+    it('leaves non-streamable (SSE, STDIO) connections alone', () => {
+      const inbound = new Map<string, any>([['sse-1', { server: { transport: { close: vi.fn() } } }]]);
+      (mockServerManager as any).getInboundConnections = vi.fn(() => inbound);
+
+      sessionService.sweepIdleSessions(HOUR, 0);
+      expect(sessionService.sweepIdleSessions(HOUR, 10 * HOUR)).toBe(0);
+      expect(mockServerManager.disconnectTransport).not.toHaveBeenCalled();
+    });
+  });
 });

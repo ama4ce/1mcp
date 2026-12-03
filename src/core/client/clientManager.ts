@@ -140,6 +140,11 @@ export class ClientManager {
       if (error.code === 400 && /\bError POSTing to endpoint:\s+invalid session\s*$/i.test(error.message)) {
         return true;
       }
+      // An upstream 1MCP before the 404 fix answered an unknown session id with
+      // 400 {"error":{"message":"Bad Request: Server not initialized"}}.
+      if (error.code === 400 && /Server not initialized/i.test(error.message)) {
+        return true;
+      }
     }
     const message = error instanceof Error ? error.message : String(error);
     return /session not found/i.test(message);
