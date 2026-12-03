@@ -268,6 +268,13 @@ describe('ClientManager (Integration)', () => {
     it.each([
       ['bridge', lostSession()],
       ['GitHub', new StreamableHTTPError(400, 'Error POSTing to endpoint: invalid session\n')],
+      [
+        'older 1MCP',
+        new StreamableHTTPError(
+          400,
+          'Error POSTing to endpoint: {"jsonrpc":"2.0","error":{"code":-32000,"message":"Bad Request: Server not initialized"},"id":null}',
+        ),
+      ],
     ])('reconnects when the %s keepalive ping finds the session gone', async (_upstream, error) => {
       const original = await connectRemote('platform_redis_prod_app');
       (mockClient.ping as unknown as MockInstance).mockRejectedValueOnce(error);

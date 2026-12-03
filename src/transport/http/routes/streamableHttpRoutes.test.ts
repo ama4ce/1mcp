@@ -4,7 +4,7 @@ import { STREAMABLE_HTTP_ENDPOINT } from '@src/constants.js';
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { setupStreamableHttpRoutes } from './streamableHttpRoutes.js';
+import { resolveSessionIdleTtlMs, setupStreamableHttpRoutes } from './streamableHttpRoutes.js';
 
 // Mock all external dependencies
 vi.mock('node:crypto', () => ({
@@ -264,7 +264,7 @@ describe('Streamable HTTP Routes', () => {
       expect(mockTransport.handleRequest).toHaveBeenCalledWith(mockRequest, mockResponse, mockRequest.body);
     });
 
-    it('should create new session (restoration failed behavior) when session not found', async () => {
+    it('should create the session with the provided ID when an unknown session sends initialize', async () => {
       mockSessionService.getSession.mockResolvedValue(null);
       const mockTransport = {
         sessionId: 'restored-failed-new-session',
@@ -276,11 +276,37 @@ describe('Streamable HTTP Routes', () => {
       });
 
       mockRequest.headers = { 'mcp-session-id': 'unknown-session-id' };
+      mockRequest.body = {
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'initialize',
+        params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'proxy', version: '1' } },
+      };
       await postHandler(mockRequest, mockResponse);
 
       expect(mockSessionService.getSession).toHaveBeenCalledWith('unknown-session-id');
-      expect(mockSessionService.createSession).toHaveBeenCalled(); // Should attempt to create/restore with provided ID
+      expect(mockSessionService.createSession).toHaveBeenCalledWith(expect.anything(), undefined, 'unknown-session-id');
       expect(mockTransport.handleRequest).toHaveBeenCalledWith(mockRequest, mockResponse, mockRequest.body);
+    });
+
+    it.each([
+      ['a tools/call', { jsonrpc: '2.0', id: 7, method: 'tools/call', params: { name: 'x', arguments: {} } }],
+      ['a ping', { jsonrpc: '2.0', id: 8, method: 'ping' }],
+      ['a batch without initialize', [{ jsonrpc: '2.0', id: 9, method: 'tools/list' }]],
+    ])('should answer 404 and create no session when an unknown session sends %s', async (_label, body) => {
+      mockSessionService.getSession.mockResolvedValue(null);
+
+      mockRequest.headers = { 'mcp-session-id': 'stale-session-id' };
+      mockRequest.body = body;
+      await postHandler(mockRequest, mockResponse);
+
+      expect(mockSessionService.createSession).not.toHaveBeenCalled();
+      expect(mockResponse.status).toHaveBeenCalledWith(404);
+      expect(mockResponse.json).toHaveBeenCalledWith({
+        jsonrpc: '2.0',
+        error: { code: -32001, message: 'Session not found' },
+        id: null,
+      });
     });
 
     it('should handle errors gracefully', async () => {
@@ -414,5 +440,18 @@ describe('Streamable HTTP Routes', () => {
 
       expect(mockResponse.status).toHaveBeenCalledWith(500);
     });
+  });
+});
+
+describe('resolveSessionIdleTtlMs', () => {
+  it.each([
+    [undefined, 12 * 60 * 60 * 1000],
+    ['', 12 * 60 * 60 * 1000],
+    ['abc', 12 * 60 * 60 * 1000],
+    ['-5', 12 * 60 * 60 * 1000],
+    ['0', 0],
+    ['90', 90 * 60 * 1000],
+  ])('maps %s to %d ms', (raw, expected) => {
+    expect(resolveSessionIdleTtlMs(raw)).toBe(expected);
   });
 });

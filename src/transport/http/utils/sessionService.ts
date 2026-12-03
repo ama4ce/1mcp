@@ -45,11 +45,87 @@ function isValidSessionId(sessionId: string): boolean {
  * Encapsulates creation, restoration, and cleanup of sessions.
  */
 export class SessionService {
+  // Last request seen per Streamable HTTP session held in memory.
+  private readonly lastSeenAt = new Map<string, number>();
+  private idleSweepTimer: ReturnType<typeof setInterval> | null = null;
+
   constructor(
     private serverManager: ServerManager,
     private sessionRepository: StreamableSessionRepository,
     private asyncOrchestrator?: AsyncLoadingOrchestrator,
   ) {}
+
+  /**
+   * Periodically closes Streamable HTTP sessions with no request for `idleMs`.
+   *
+   * A session stays connected in memory until its client sends DELETE or drops a GET stream. A client
+   * that just stops (a proxy worker shut down for idleness, a killed process) does neither, so its
+   * session (an MCP Server with all its handlers) stayed in memory for the life of the process. Active
+   * clients send keepalive pings well within the TTL; a closed session that comes back gets 404 and
+   * starts a new one.
+   */
+  startIdleSweep(idleMs: number, intervalMs: number = Math.min(idleMs, 5 * 60 * 1000)): void {
+    this.stopIdleSweep();
+    if (!(idleMs > 0)) {
+      return;
+    }
+    this.idleSweepTimer = setInterval(() => {
+      this.sweepIdleSessions(idleMs);
+    }, intervalMs);
+    this.idleSweepTimer.unref?.();
+  }
+
+  stopIdleSweep(): void {
+    if (this.idleSweepTimer) {
+      clearInterval(this.idleSweepTimer);
+      this.idleSweepTimer = null;
+    }
+  }
+
+  /**
+   * Closes the in-memory Streamable HTTP sessions idle for at least `idleMs`.
+   *
+   * @returns the number of sessions closed
+   */
+  sweepIdleSessions(idleMs: number, now: number = Date.now()): number {
+    const inbound = this.serverManager.getInboundConnections();
+    let closed = 0;
+    for (const [sessionId, connection] of inbound) {
+      const transport = connection.server.transport;
+      if (
+        !(transport instanceof StreamableHTTPServerTransport) &&
+        !(transport instanceof RestorableStreamableHTTPServerTransport)
+      ) {
+        continue;
+      }
+      const seenAt = this.lastSeenAt.get(sessionId);
+      if (seenAt === undefined) {
+        // Connected before tracking started: start its clock now.
+        this.lastSeenAt.set(sessionId, now);
+        continue;
+      }
+      if (now - seenAt < idleMs) {
+        continue;
+      }
+      this.lastSeenAt.delete(sessionId);
+      closed += 1;
+      // forceClose closes the transport; its onclose handler also deletes the persisted session.
+      void this.serverManager.disconnectTransport(sessionId, true);
+    }
+    for (const sessionId of this.lastSeenAt.keys()) {
+      if (!inbound.has(sessionId)) {
+        this.lastSeenAt.delete(sessionId);
+      }
+    }
+    if (closed > 0) {
+      logger.warn(`Closed ${closed} Streamable HTTP session(s) idle for ${Math.round(idleMs / 60000)} min`);
+    }
+    return closed;
+  }
+
+  private markSeen(sessionId: string): void {
+    this.lastSeenAt.set(sessionId, Date.now());
+  }
 
   /**
    * Retrieves an existing session transport or tries to restore it.
@@ -76,6 +152,7 @@ export class SessionService {
       ) {
         // Update last accessed time for active sessions
         this.sessionRepository.updateAccess(sessionId);
+        this.markSeen(sessionId);
         return existingTransport;
       }
       // Transport exists but is wrong type (e.g., STDIO), so it's not usable here
@@ -154,6 +231,7 @@ export class SessionService {
 
       // Update last accessed time
       this.sessionRepository.updateAccess(sessionId);
+      this.markSeen(sessionId);
 
       logger.info(`Successfully restored streamable session: ${sessionId} (restored: ${transport.isRestored()})`);
       return { transport };
@@ -214,6 +292,8 @@ export class SessionService {
       logger.error(`Failed to connect transport ${sessionId}:`, error);
       throw new Error(`Session creation failed: connection error - ${errorMessage}`);
     }
+
+    this.markSeen(sessionId);
 
     // Try to persist session to storage
     let persisted = false;
